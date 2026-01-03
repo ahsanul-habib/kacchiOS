@@ -1,84 +1,38 @@
-/* scheduler.h - Process Scheduler Interface */
-#ifndef SCHEDULER_H
-#define SCHEDULER_H
+/* scheduler.h - scheduler and context switch definitions */
+
+#ifndef _SCHEDULER_H_
+#define _SCHEDULER_H_
 
 #include "types.h"
 #include "process.h"
 
-/* Scheduling policies */
-typedef enum {
-    SCHED_POLICY_ROUND_ROBIN = 0,   /* Round-robin scheduling */
-    SCHED_POLICY_PRIORITY,          /* Priority-based scheduling */
-    SCHED_POLICY_PRIORITY_RR,       /* Priority with round-robin per level */
-    SCHED_POLICY_FCFS               /* First-Come-First-Served */
-} sched_policy_t;
+/* Scheduling policy constants */
+#define	SCHED_RR	0		/* round-robin scheduling	*/
+#define	SCHED_PRIO	1		/* priority scheduling		*/
 
-/* Scheduler configuration */
-typedef struct {
-    sched_policy_t policy;          /* Current scheduling policy */
-    uint32_t default_quantum;       /* Default time quantum (ticks) */
-    uint32_t min_quantum;           /* Minimum time quantum */
-    uint32_t max_quantum;           /* Maximum time quantum */
-    uint32_t aging_threshold;       /* Ticks before aging kicks in */
-    uint32_t aging_boost_interval;  /* How often to check for aging */
-    uint8_t enable_aging;           /* 1 if aging enabled, 0 otherwise */
-    uint8_t enable_preemption;      /* 1 if preemptive, 0 if cooperative */
-} sched_config_t;
+/* Default time quantum in ticks */
+#define	QUANTUM		100		/* default time quantum		*/
 
-/* Scheduler statistics */
-typedef struct {
-    uint32_t total_context_switches;    /* Total context switches */
-    uint32_t total_ticks;                /* Total scheduler ticks */
-    uint32_t idle_ticks;                 /* Ticks spent idle */
-    uint32_t total_aging_boosts;         /* Total priority boosts from aging */
-    uint32_t preemptions;                /* Number of preemptions */
-    uint32_t voluntary_yields;           /* Number of voluntary yields */
-} sched_stats_t;
+/* Scheduler global variables */
+extern	uint32_t	schedpolicy;	/* current scheduling policy	*/
+extern	uint32_t	defquantum;	/* default time quantum		*/
+extern	uint32_t	preempt;	/* preemption counter		*/
+extern	uint32_t	aging_thresh;	/* threshold for priority aging	*/
+extern	uint8_t		aging_enable;	/* 1 if aging is enabled	*/
 
-/* Scheduler Initialization */
-void scheduler_init(sched_policy_t policy, uint32_t default_quantum);
+/* Scheduler functions */
+extern	void		schedinit(uint32_t policy, uint32_t quantum);
+extern	void		resched(void);
+extern	void		sched_tick(void);
+extern	void		yield(void);
+extern	void		ctxsw(struct context *old, struct context *new);
 
-/* Scheduling Functions */
-void scheduler_start(void);                     /* Start the scheduler */
-void scheduler_stop(void);                      /* Stop the scheduler */
-void scheduler_tick(void);                      /* Called on timer tick */
-void scheduler_schedule(void);                  /* Trigger scheduling decision */
-void scheduler_yield(void);                     /* Current process yields CPU */
+/* Aging support */
+extern	void		check_aging(void);
+extern	void		boost_aging(int32_t pid);
 
-/* Context Switch */
-void scheduler_switch_context(process_t *from, process_t *to);
+/* Utility functions */
+extern	void		printschedstats(void);
 
-/* Policy Configuration */
-void scheduler_set_policy(sched_policy_t policy);
-sched_policy_t scheduler_get_policy(void);
-void scheduler_set_quantum(uint32_t quantum);
-uint32_t scheduler_get_quantum(void);
+#endif
 
-/* Aging Configuration */
-void scheduler_enable_aging(uint8_t enable);
-void scheduler_set_aging_threshold(uint32_t threshold);
-void scheduler_set_aging_interval(uint32_t interval);
-void scheduler_check_aging(void);               /* Check and apply aging */
-
-/* Preemption Control */
-void scheduler_enable_preemption(uint8_t enable);
-uint8_t scheduler_is_preemptive(void);
-
-/* Process Time Quantum Management */
-void scheduler_set_process_quantum(uint32_t pid, uint32_t quantum);
-uint32_t scheduler_get_process_quantum(uint32_t pid);
-
-/* Statistics and Monitoring */
-void scheduler_get_stats(sched_stats_t *stats);
-void scheduler_print_stats(void);
-void scheduler_reset_stats(void);
-
-/* Utility Functions */
-const char *scheduler_policy_to_string(sched_policy_t policy);
-void scheduler_print_config(void);
-
-/* Advanced Scheduling */
-process_t *scheduler_select_next_process(void);  /* Select next process to run */
-void scheduler_update_process_time(process_t *proc, uint32_t ticks);
-
-#endif /* SCHEDULER_H */

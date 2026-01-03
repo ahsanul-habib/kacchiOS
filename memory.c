@@ -1,386 +1,235 @@
-/* memory.c - Memory Manager Implementation */
+/* memory.c - memory management routines */
+
 #include "memory.h"
 #include "string.h"
 #include "serial.h"
 
-/* Global heap management */
-static heap_block_t heap_blocks[MAX_BLOCKS];
-static uint32_t num_heap_blocks = 0;
-static void *heap_start = (void*)HEAP_START;
-static void *heap_current = (void*)HEAP_START;
-static size_t heap_used = 0;
+/* Global memory list */
+struct	memblk	memlist;		/* head of free memory list	*/
+void	*minheap;			/* start of heap area		*/
+void	*maxheap;			/* end of heap area		*/
 
-/* Global stack management */
-#define MAX_PROCESS_STACKS 32
-static stack_descriptor_t stack_table[MAX_PROCESS_STACKS];
-static uint32_t num_stacks = 0;
-static void *stack_region_start = NULL;
+/* Roundmb to multiple of 4 bytes */
+#define	roundmb(x)	(uint32_t)( (((uint32_t)(x)) + 3) & (~3) )
 
-/* Forward declarations for internal functions */
-static heap_block_t *find_free_block(size_t size);
-static void merge_free_blocks(void);
-static void split_block(heap_block_t *block, size_t size);
 
-/*
- * Initialize the memory manager
+/*------------------------------------------------------------------------
+ * meminit - initialize memory manager
+ *------------------------------------------------------------------------
  */
-void memory_init(void) {
-    /* Initialize heap blocks */
-    for (uint32_t i = 0; i < MAX_BLOCKS; i++) {
-        heap_blocks[i].address = NULL;
-        heap_blocks[i].size = 0;
-        heap_blocks[i].is_free = BLOCK_FREE;
-        heap_blocks[i].next = NULL;
-    }
-    
-    /* Create initial free block covering entire heap */
-    heap_blocks[0].address = heap_start;
-    heap_blocks[0].size = HEAP_SIZE;
-    heap_blocks[0].is_free = BLOCK_FREE;
-    heap_blocks[0].next = NULL;
-    num_heap_blocks = 1;
-    
-    /* Initialize stack region (after heap) */
-    stack_region_start = (void*)((uint32_t)HEAP_START + HEAP_SIZE);
-    
-    /* Initialize stack table */
-    for (uint32_t i = 0; i < MAX_PROCESS_STACKS; i++) {
-        stack_table[i].base = NULL;
-        stack_table[i].top = NULL;
-        stack_table[i].size = 0;
-        stack_table[i].pid = 0;
-        stack_table[i].is_free = 1;
-    }
-    
-    serial_puts("[MEMORY] Memory manager initialized\n");
-    serial_puts("[MEMORY] Heap: 0x");
-    serial_put_hex((uint32_t)heap_start);
-    serial_puts(" - 0x");
-    serial_put_hex((uint32_t)heap_start + HEAP_SIZE);
-    serial_puts(" (");
-    serial_put_dec(HEAP_SIZE / 1024 / 1024);
-    serial_puts(" MB)\n");
+void	meminit(void)
+{
+	struct	memblk	*memptr;	/* memory block pointer		*/
+
+	/* Initialize heap boundaries */
+	minheap = (void *)HEAP_START;
+	maxheap = (void *)(HEAP_START + HEAP_SIZE);
+
+	/* Initialize the memory list as one big free block */
+	memlist.mnext = (struct memblk *)minheap;
+	memptr = memlist.mnext;
+	memptr->mnext = (struct memblk *)NULL;
+	memptr->mlen = (uint32_t)maxheap - (uint32_t)minheap;
+
+	serial_puts("[MEMORY] Memory manager initialized\n");
+	serial_puts("[MEMORY] Heap: 0x");
+	serial_put_hex((uint32_t)minheap);
+	serial_puts(" - 0x");
+	serial_put_hex((uint32_t)maxheap);
+	serial_puts(" (");
+	serial_put_dec(HEAP_SIZE / 1024 / 1024);
+	serial_puts(" MB)\n");
 }
 
-/*
- * Find a free block that can fit the requested size using First Fit algorithm
+/*------------------------------------------------------------------------
+ * getmem - allocate heap memory, returning lowest address
+ *------------------------------------------------------------------------
  */
-static heap_block_t *find_free_block(size_t size) {
-    for (uint32_t i = 0; i < num_heap_blocks; i++) {
-        if (heap_blocks[i].is_free == BLOCK_FREE && heap_blocks[i].size >= size) {
-            return &heap_blocks[i];
-        }
-    }
-    return NULL;
+char	*getmem(
+	  uint32_t	nbytes		/* size in bytes		*/
+	)
+{
+	struct	memblk	*prev, *curr, *leftover;
+
+	if (nbytes == 0) {
+		return (char *)NULL;
+	}
+
+	nbytes = (uint32_t) roundmb(nbytes);	/* round to multiple of 4	*/
+
+	prev = &memlist;
+	curr = memlist.mnext;
+
+	/* Scan list for first fit */
+	while (curr != NULL) {
+		if (curr->mlen == nbytes) {
+			/* Block is exact fit */
+			prev->mnext = curr->mnext;
+			return (char *)(curr);
+
+		} else if (curr->mlen > nbytes) {
+			/* Block is too big - split it */
+			leftover = (struct memblk *)((uint32_t)curr + nbytes);
+			prev->mnext = leftover;
+			leftover->mnext = curr->mnext;
+			leftover->mlen = curr->mlen - nbytes;
+			return (char *)(curr);
+		}
+		prev = curr;
+		curr = curr->mnext;
+	}
+
+	return (char *)NULL;		/* no block found		*/
 }
 
-/*
- * Split a block into two if it's larger than needed
+/*------------------------------------------------------------------------
+ * getstk - allocate stack memory, returning highest address
+ *------------------------------------------------------------------------
  */
-static void split_block(heap_block_t *block, size_t size) {
-    if (block->size > size + 32 && num_heap_blocks < MAX_BLOCKS) {
-        /* Find a free slot in the heap_blocks array */
-        uint32_t new_idx = num_heap_blocks;
-        
-        /* Create new block with remaining space */
-        heap_blocks[new_idx].address = (void*)((uint32_t)block->address + size);
-        heap_blocks[new_idx].size = block->size - size;
-        heap_blocks[new_idx].is_free = BLOCK_FREE;
-        heap_blocks[new_idx].next = block->next;
-        
-        /* Update original block */
-        block->size = size;
-        block->next = &heap_blocks[new_idx];
-        
-        num_heap_blocks++;
-    }
+void	*getstk(
+	  uint32_t	nbytes		/* size in bytes		*/
+	)
+{
+	struct	memblk	*prev, *curr;
+	struct	memblk	*fits, *fitsprev;
+	uint32_t	top;
+
+	if (nbytes == 0) {
+		return (void *)NULL;
+	}
+
+	nbytes = (uint32_t) roundmb(nbytes);	/* round to multiple of 4	*/
+
+	prev = &memlist;
+	curr = memlist.mnext;
+	fits = NULL;
+	fitsprev = NULL;
+
+	/* Scan list for block that fits (any fit will work) */
+	while (curr != NULL) {
+		if (curr->mlen >= nbytes) {
+			fits = curr;
+			fitsprev = prev;
+		}
+		prev = curr;
+		curr = curr->mnext;
+	}
+
+	if (fits == NULL) {
+		return (void *)NULL;	/* no block found		*/
+	}
+
+	/* Remove from list */
+	if (fits->mlen == nbytes) {
+		/* Block is exact fit */
+		fitsprev->mnext = fits->mnext;
+	} else {
+		/* Block is too big - allocate from top */
+		fits->mlen -= nbytes;
+	}
+
+	top = (uint32_t)fits + fits->mlen + nbytes;
+	return (void *)top;
 }
 
-/*
- * Merge adjacent free blocks to reduce fragmentation
+/*------------------------------------------------------------------------
+ * freemem - free a memory block, merging with adjacent free blocks
+ *------------------------------------------------------------------------
  */
-static void merge_free_blocks(void) {
-    for (uint32_t i = 0; i < num_heap_blocks - 1; i++) {
-        if (heap_blocks[i].is_free == BLOCK_FREE) {
-            for (uint32_t j = i + 1; j < num_heap_blocks; j++) {
-                /* Check if blocks are adjacent */
-                void *end_of_i = (void*)((uint32_t)heap_blocks[i].address + heap_blocks[i].size);
-                
-                if (heap_blocks[j].is_free == BLOCK_FREE && 
-                    heap_blocks[j].address == end_of_i) {
-                    /* Merge block j into block i */
-                    heap_blocks[i].size += heap_blocks[j].size;
-                    heap_blocks[i].next = heap_blocks[j].next;
-                    
-                    /* Remove block j by shifting remaining blocks */
-                    for (uint32_t k = j; k < num_heap_blocks - 1; k++) {
-                        heap_blocks[k] = heap_blocks[k + 1];
-                    }
-                    num_heap_blocks--;
-                    j--; /* Check again with the shifted block */
-                }
-            }
-        }
-    }
+int32_t	freemem(
+	  char		*blkaddr,	/* address of block		*/
+	  uint32_t	nbytes		/* size in bytes		*/
+	)
+{
+	struct	memblk	*next, *prev, *block;
+
+	if ((nbytes == 0) || ((uint32_t)blkaddr < (uint32_t)minheap)
+			  || ((uint32_t)blkaddr > (uint32_t)maxheap)) {
+		return -1;
+	}
+
+	nbytes = (uint32_t) roundmb(nbytes);
+	block = (struct memblk *)blkaddr;
+
+	prev = &memlist;
+	next = memlist.mnext;
+
+	/* Find position in free list */
+	while ((next != NULL) && (next < block)) {
+		prev = next;
+		next = next->mnext;
+	}
+
+	/* Coalesce with next block if adjacent */
+	if (((uint32_t)block + nbytes) == (uint32_t)next) {
+		block->mlen = nbytes + next->mlen;
+		block->mnext = next->mnext;
+	} else {
+		block->mlen = nbytes;
+		block->mnext = next;
+	}
+
+	/* Coalesce with previous block if adjacent */
+	if (((uint32_t)prev + prev->mlen) == (uint32_t)block) {
+		prev->mlen += block->mlen;
+		prev->mnext = block->mnext;
+	} else {
+		prev->mnext = block;
+	}
+
+	return 0;
 }
 
-/*
- * Allocate heap memory (like malloc)
+/*------------------------------------------------------------------------
+ * freestk - free stack memory allocated by getstk
+ *------------------------------------------------------------------------
  */
-void *kmalloc(size_t size) {
-    if (size == 0) {
-        return NULL;
-    }
-    
-    /* Align size to 4-byte boundary */
-    size = (size + 3) & ~3;
-    
-    /* Find a suitable free block */
-    heap_block_t *block = find_free_block(size);
-    
-    if (block == NULL) {
-        /* Try defragmentation and search again */
-        merge_free_blocks();
-        block = find_free_block(size);
-        
-        if (block == NULL) {
-            serial_puts("[MEMORY] kmalloc failed: out of memory\n");
-            return NULL;
-        }
-    }
-    
-    /* Split block if it's much larger than needed */
-    split_block(block, size);
-    
-    /* Mark block as allocated */
-    block->is_free = BLOCK_ALLOCATED;
-    heap_used += block->size;
-    
-    return block->address;
+int32_t	freestk(
+	  void		*blkaddr,	/* address of top of stack	*/
+	  uint32_t	nbytes		/* size in bytes		*/
+	)
+{
+	/* Calculate actual starting address (stack grows down) */
+	return freemem((char *)((uint32_t)blkaddr - nbytes), nbytes);
 }
 
-/*
- * Free heap memory (like free)
+/*------------------------------------------------------------------------
+ * memstat - print memory statistics
+ *------------------------------------------------------------------------
  */
-void kfree(void *ptr) {
-    if (ptr == NULL) {
-        return;
-    }
-    
-    /* Find the block containing this address */
-    for (uint32_t i = 0; i < num_heap_blocks; i++) {
-        if (heap_blocks[i].address == ptr) {
-            if (heap_blocks[i].is_free == BLOCK_FREE) {
-                serial_puts("[MEMORY] Warning: Double free detected\n");
-                return;
-            }
-            
-            heap_blocks[i].is_free = BLOCK_FREE;
-            heap_used -= heap_blocks[i].size;
-            
-            /* Merge adjacent free blocks */
-            merge_free_blocks();
-            return;
-        }
-    }
-    
-    serial_puts("[MEMORY] Warning: Attempt to free invalid pointer\n");
+void	memstat(void)
+{
+	struct	memblk	*curr;
+	uint32_t	total_free = 0;
+	uint32_t	num_blocks = 0;
+	uint32_t	largest = 0;
+
+	curr = memlist.mnext;
+	while (curr != NULL) {
+		total_free += curr->mlen;
+		num_blocks++;
+		if (curr->mlen > largest) {
+			largest = curr->mlen;
+		}
+		curr = curr->mnext;
+	}
+
+	serial_puts("\n=== Memory Statistics ===\n");
+	serial_puts("Heap Total:  ");
+	serial_put_dec(HEAP_SIZE / 1024);
+	serial_puts(" KB\n");
+	serial_puts("Heap Free:   ");
+	serial_put_dec(total_free / 1024);
+	serial_puts(" KB\n");
+	serial_puts("Heap Used:   ");
+	serial_put_dec((HEAP_SIZE - total_free) / 1024);
+	serial_puts(" KB\n");
+	serial_puts("Free Blocks: ");
+	serial_put_dec(num_blocks);
+	serial_puts("\n");
+	serial_puts("Largest:     ");
+	serial_put_dec(largest / 1024);
+	serial_puts(" KB\n");
+	serial_puts("========================\n\n");
 }
 
-/*
- * Reallocate memory (like realloc)
- */
-void *krealloc(void *ptr, size_t new_size) {
-    if (ptr == NULL) {
-        return kmalloc(new_size);
-    }
-    
-    if (new_size == 0) {
-        kfree(ptr);
-        return NULL;
-    }
-    
-    /* Find the original block */
-    heap_block_t *old_block = NULL;
-    for (uint32_t i = 0; i < num_heap_blocks; i++) {
-        if (heap_blocks[i].address == ptr) {
-            old_block = &heap_blocks[i];
-            break;
-        }
-    }
-    
-    if (old_block == NULL) {
-        return NULL;
-    }
-    
-    /* If new size fits in current block, just adjust size */
-    if (new_size <= old_block->size) {
-        return ptr;
-    }
-    
-    /* Allocate new block and copy data */
-    void *new_ptr = kmalloc(new_size);
-    if (new_ptr == NULL) {
-        return NULL;
-    }
-    
-    /* Copy old data to new location */
-    memcpy(new_ptr, ptr, old_block->size);
-    kfree(ptr);
-    
-    return new_ptr;
-}
-
-/*
- * Allocate and zero memory (like calloc)
- */
-void *kcalloc(size_t num, size_t size) {
-    size_t total_size = num * size;
-    void *ptr = kmalloc(total_size);
-    
-    if (ptr != NULL) {
-        memset(ptr, 0, total_size);
-    }
-    
-    return ptr;
-}
-
-/*
- * Allocate a stack for a process
- */
-void *stack_alloc(uint32_t pid) {
-    /* Find a free stack slot */
-    for (uint32_t i = 0; i < MAX_PROCESS_STACKS; i++) {
-        if (stack_table[i].is_free) {
-            /* Calculate stack address */
-            void *stack_base = (void*)((uint32_t)stack_region_start + (i * STACK_SIZE));
-            void *stack_top = (void*)((uint32_t)stack_base + STACK_SIZE);
-            
-            /* Initialize stack descriptor */
-            stack_table[i].base = stack_base;
-            stack_table[i].top = stack_top;
-            stack_table[i].size = STACK_SIZE;
-            stack_table[i].pid = pid;
-            stack_table[i].is_free = 0;
-            
-            num_stacks++;
-            
-            /* Zero out the stack memory */
-            memset(stack_base, 0, STACK_SIZE);
-            
-            return stack_top; /* Stack grows downward, so return top */
-        }
-    }
-    
-    serial_puts("[MEMORY] stack_alloc failed: no free stack slots\n");
-    return NULL;
-}
-
-/*
- * Free a stack for a process
- */
-void stack_free(uint32_t pid) {
-    for (uint32_t i = 0; i < MAX_PROCESS_STACKS; i++) {
-        if (!stack_table[i].is_free && stack_table[i].pid == pid) {
-            stack_table[i].base = NULL;
-            stack_table[i].top = NULL;
-            stack_table[i].size = 0;
-            stack_table[i].pid = 0;
-            stack_table[i].is_free = 1;
-            
-            num_stacks--;
-            return;
-        }
-    }
-}
-
-/*
- * Get stack base address for a process
- */
-void *stack_get_base(uint32_t pid) {
-    for (uint32_t i = 0; i < MAX_PROCESS_STACKS; i++) {
-        if (!stack_table[i].is_free && stack_table[i].pid == pid) {
-            return stack_table[i].base;
-        }
-    }
-    return NULL;
-}
-
-/*
- * Get stack top address for a process
- */
-void *stack_get_top(uint32_t pid) {
-    for (uint32_t i = 0; i < MAX_PROCESS_STACKS; i++) {
-        if (!stack_table[i].is_free && stack_table[i].pid == pid) {
-            return stack_table[i].top;
-        }
-    }
-    return NULL;
-}
-
-/*
- * Get memory statistics
- */
-void memory_get_stats(memory_stats_t *stats) {
-    if (stats == NULL) {
-        return;
-    }
-    
-    stats->total_heap = HEAP_SIZE;
-    stats->used_heap = heap_used;
-    stats->free_heap = HEAP_SIZE - heap_used;
-    stats->total_stacks = num_stacks * STACK_SIZE;
-    stats->num_stacks = num_stacks;
-    
-    /* Count active allocations */
-    stats->num_allocations = 0;
-    for (uint32_t i = 0; i < num_heap_blocks; i++) {
-        if (heap_blocks[i].is_free == BLOCK_ALLOCATED) {
-            stats->num_allocations++;
-        }
-    }
-}
-
-/*
- * Print memory statistics
- */
-void memory_print_stats(void) {
-    memory_stats_t stats;
-    memory_get_stats(&stats);
-    
-    serial_puts("\n=== Memory Statistics ===\n");
-    serial_puts("Heap Total:  ");
-    serial_put_dec(stats.total_heap / 1024);
-    serial_puts(" KB\n");
-    
-    serial_puts("Heap Used:   ");
-    serial_put_dec(stats.used_heap / 1024);
-    serial_puts(" KB\n");
-    
-    serial_puts("Heap Free:   ");
-    serial_put_dec(stats.free_heap / 1024);
-    serial_puts(" KB\n");
-    
-    serial_puts("Allocations: ");
-    serial_put_dec(stats.num_allocations);
-    serial_puts("\n");
-    
-    serial_puts("Stacks:      ");
-    serial_put_dec(stats.num_stacks);
-    serial_puts(" (");
-    serial_put_dec(stats.total_stacks / 1024);
-    serial_puts(" KB)\n");
-    
-    serial_puts("Heap Blocks: ");
-    serial_put_dec(num_heap_blocks);
-    serial_puts("\n");
-    serial_puts("========================\n\n");
-}
-
-/*
- * Defragment heap memory by merging adjacent free blocks
- */
-void memory_defragment(void) {
-    merge_free_blocks();
-    serial_puts("[MEMORY] Heap defragmented\n");
-}
